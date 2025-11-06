@@ -1,0 +1,101 @@
+packages <- c("foreign", "dplyr", "tidyr", "lubridate", "ggplot2", "scales")
+to_install <- packages[!packages %in% installed.packages()[,"Package"]]
+if (length(to_install)) install.packages(to_install, quiet = TRUE)
+invisible(lapply(packages, library, character.only = TRUE))
+
+# Read cleaned CSV
+file_path <- "D:/Users/THINKPAD/Documents/Practice projects excel/Practice Project 2 cleaned data by sql.csv"
+options(stringsAsFactors = FALSE)
+df <- read.csv(file_path, fileEncoding = "UTF-8-BOM", na.strings = c("", "NA"))
+names(df) <- names(df) |> tolower() |> gsub("\\s+", "_", x = _, perl = TRUE)
+
+# Standardize dates and stage order
+date_cols <- c("posted_date", "application_date", "stage_date")
+for (cc in intersect(date_cols, names(df))) df[[cc]] <- as.Date(df[[cc]])
+source_col <- if ("source_clean" %in% names(df)) "source_clean" else if ("source" %in% names(df)) "source" else NA_character_
+job_label <- if ("job_title" %in% names(df)) "job_title" else if ("job_id" %in% names(df)) "job_id" else NA_character_
+if ("stage" %in% names(df)) df$stage <- factor(df$stage, levels = c("Applied","Phone Screen","Onsite","Offer","Hired"))
+
+# Funnel by source
+if (!is.na(source_col) && "stage" %in% names(df)) {
+  funnel_by_source <- df |>
+    filter(!is.na(.data[[source_col]])) |>
+    group_by(.data[[source_col]], stage, .drop = FALSE) |>
+    summarise(n = n(), .groups = "drop") |>
+    group_by(.data[[source_col]]) |>
+    mutate(total_applied = sum(n[stage == "Applied"], na.rm = TRUE),
+           conv_rate = ifelse(as.character(stage) == "Applied", 1, n / total_applied)) |>
+    ungroup()
+  print(funnel_by_source)
+  p1 <- ggplot(funnel_by_source, aes(x = stage, y = n, group = .data[[source_col]], color = .data[[source_col]])) +
+    geom_line(size = 1.2, na.rm = TRUE) + geom_point(size = 2, na.rm = TRUE) +
+    facet_wrap(as.formula(paste("~", source_col))) +
+    labs(title = "Hiring Funnel by Source", x = "Stage", y = "Count", color = "Source") +
+    theme_minimal()
+  print(p1)
+}
+
+# Funnel by job
+if (!is.na(job_label) && "stage" %in% names(df)) {
+  funnel_by_job <- df |>
+    filter(!is.na(.data[[job_label]])) |>
+    group_by(.data[[job_label]], stage, .drop = FALSE) |>
+    summarise(n = n(), .groups = "drop") |>
+    arrange(.data[[job_label]], stage)
+  print(funnel_by_job)
+}
+
+# SLA risk
+has_sla <- all(c("posted_date", "target_fill_days") %in% names(df))
+if (has_sla) {
+  today <- as.Date(Sys.Date())
+  sla <- df |>
+    mutate(target_fill_days = suppressWarnings(as.integer(target_fill_days))) |>
+    group_by(.data[[job_label]], posted_date, target_fill_days) |>
+    summarise(days_since_posted = as.integer(today - min(posted_date, na.rm = TRUE)),
+              hired = if ("stage" %in% names(df)) any(stage == "Hired", na.rm = TRUE) else FALSE,
+              .groups = "drop") |>
+    mutate(sla_risk = case_when(
+      hired ~ "Closed",
+      is.na(target_fill_days) | is.na(days_since_posted) ~ "Unknown",
+      days_since_posted > target_fill_days ~ "Over SLA",
+      days_since_posted > 0.8 * target_fill_days ~ "At Risk",
+      TRUE ~ "On Track"
+    ))
+  print(sla)
+  p2 <- ggplot(sla, aes(x = .data[[job_label]], y = days_since_posted, fill = sla_risk)) +
+    geom_col() + geom_hline(aes(yintercept = target_fill_days), linetype = "dashed") +
+    coord_flip() +
+    labs(title = "Time Since Posting vs Target Fill Days",
+         x = ifelse(job_label == "job_title", "Job Title", "Job ID"), y = "Days since posted") +
+    scale_fill_manual(values = c("Over SLA"="#d73027","At Risk"="#fc8d59","On Track"="#91bfdb","Closed"="#66bd63","Unknown"="#bdbdbd")) +
+    theme_minimal()
+  print(p2)
+}
+
+# Recommendations
+recs <- c()
+if (exists("funnel_by_source")) {
+  src_conv <- funnel_by_source |>
+    filter(stage %in% c("Offer","Hired")) |>
+    pivot_wider(id_cols = all_of(source_col), names_from = stage, values_from = conv_rate) |>
+    mutate(across(c(Offer,Hired), ~ replace_na(., 0))) |>
+    arrange(desc(Hired))
+  if (nrow(src_conv)) {
+    recs <- c(recs, sprintf("Invest more in %s — highest conversion to hire (%.0f%%).",
+                            src_conv[[source_col]][1], 100*src_conv$Hired[1]))
+  }
+}
+if (exists("sla")) {
+  risk_roles <- sla |> filter(sla_risk %in% c("Over SLA","At Risk")) |> pull(all_of(job_label)) |> unique()
+  if (length(risk_roles)) recs <- c(recs, paste("Escalate sourcing/interviews for:", paste(risk_roles, collapse = ", ")))
+}
+if (!is.na(source_col) && any(df[[source_col]] %in% c("Careers","Careers Page"), na.rm = TRUE)) {
+  recs <- c(recs, "Optimize job descriptions on Careers site and add screening questions.")
+}
+cat("\n--- Recommendations ---\n")
+if (length(recs)) cat(paste0("- ", recs, collapse = "\n"), "\n") else cat("- No specific recommendations.\n")
+
+# plots
+if (exists("p1")) ggsave("funnel_by_source.png", p1, width = 9, height = 6, dpi = 120)
+if (exists("p2")) ggsave("sla_vs_target.png", p2, width = 9, height = 6, dpi = 120)
